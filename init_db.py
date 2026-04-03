@@ -19,10 +19,16 @@ def setup_database():
             date_scanned TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
+    cursor.execute('''
+                   create table if not exists user_profile (
+                   id INTEGER primary key default 1,
+                   resume text Text,
+                   last updated TIMESTAMP CURRENT TIMESTAMP)
+                   ''')
     
     conn.commit()
     conn.close()
-    print("Database initialized successfully: jobs.db")
+    print("Database updated: Added 'user_profile' table.")
 
 if __name__ == "__main__":
     setup_database()
