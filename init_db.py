@@ -1,11 +1,10 @@
 import sqlite3
 
 def setup_database():
-    # This creates a file named 'jobs.db' in your folder
     conn = sqlite3.connect('jobs.db')
     cursor = conn.cursor()
 
-    # Create the table schema
+    # 1. Job Matches Table (Keeping this as is)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS job_matches (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -19,16 +18,26 @@ def setup_database():
             date_scanned TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
+
+    # 2. User Profile Table (THE UPDATE)
+    print("Refreshing the 'user_profile' table...")
+    
+    # We DROP the old one first to clear out the wrong columns
+    cursor.execute("DROP TABLE IF EXISTS user_profile")
+    
+    # Now we build it correctly for the app
+    # Note: Use underscores (resume_text) instead of spaces!
     cursor.execute('''
-                   create table if not exists user_profile (
-                   id INTEGER primary key default 1,
-                   resume text Text,
-                   last updated TIMESTAMP CURRENT TIMESTAMP)
-                   ''')
+        CREATE TABLE user_profile (
+            id INTEGER PRIMARY KEY DEFAULT 1,
+            resume_text TEXT,
+            last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
     
     conn.commit()
     conn.close()
-    print("Database updated: Added 'user_profile' table.")
+    print("✅ Database Fully Synced! You're ready to run app.py.")
 
 if __name__ == "__main__":
     setup_database()
