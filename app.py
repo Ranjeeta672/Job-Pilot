@@ -54,20 +54,26 @@ def extract_text_from_file(uploaded_file):
 
 def get_ai_analysis(job_text, resume_text, research_text=""):
     prompt = f"""
-    Compare Ranjeeta's resume to this job. 
+    Analyze Ranjeeta's resume against this job.
     RESUME: {resume_text}
-    JOB DESCRIPTION: {job_text}
-    COMPANY RESEARCH: {research_text}
+    JOB: {job_text}
+    RESEARCH: {research_text}
 
-    Analyze the hiring urgency (Immediate vs Notice Period) and company speed.
-    OUTPUT JSON ONLY: 
+    TASK:
+    1. Identify the ONE tool/skill Ranjeeta is missing (the Bridge Tool).
+    2. Calculate 'days_to_learn': How many days of study (2hrs/day) to reach 'Interview Ready' level?
+    3. Compare 'days_to_learn' with 'hiring_velocity'. If it's an 'Immediate Joiner' role and 
+    learning takes 15 days, suggest if it's realistic.
+    
+    OUTPUT JSON ONLY:
     {{
-      "match_score": int, 
-      "decision": "Apply"|"Skip"|"Learn", 
-      "bridge_tool": "string",
-      "days_to_learn": int,
-      "hiring_velocity": "Fast"|"Medium"|"Slow",
-      "interview_wait_time": "string"
+    "match_score": int,
+    "decision": "Apply"|"Skip",
+    "bridge_tool": "string",
+    "days_to_learn": int (MUST be a number, e.g. 7, 10, 15),
+    "hiring_velocity": "Immediate"|"Standard"|"Slow",
+    "resume_tweak": "One sentence specific advice",
+    "interview_wait_time": "e.g. 5-7 days"
     }}
     """
     try:
@@ -93,6 +99,7 @@ def get_company_insights(company_name):
 async def run_job_scan(resume_text):
     async with async_playwright() as p:
         user_data_dir = os.path.join(os.getcwd(), "bot_data")
+        # Headless=True keeps the browser in the background
         context = await p.chromium.launch_persistent_context(user_data_dir, headless=True, channel="chrome")
         page = context.pages[0]
         
@@ -107,19 +114,31 @@ async def run_job_scan(resume_text):
         status_bar = st.empty()
         
         for i in range(5):
-            status_bar.write(f"🔄 Analyzing Job #{i+1}...")
+            status_bar.write(f"Analyzing Job #{i+1}...")
             job_card = page.locator(card_selector).nth(i)
             if not await job_card.is_visible(): break
             
             await job_card.click()
             await asyncio.sleep(4)
 
+            # Extract basic details
             title = await page.locator(".job-details-jobs-unified-top-card__job-title").inner_text()
             company = await page.locator(".job-details-jobs-unified-top-card__company-name").inner_text()
+
+            # --- Safety Check for Location ---
+            try:
+                # Only wait 5 seconds for location to appear
+                raw_location = await page.locator(".job-details-jobs-unified-top-card__primary-description").inner_text(timeout=5000)
+                # Clean the LinkedIn location string
+                location = raw_location.split('·')[1].strip() if '·' in raw_location else raw_location.strip()
+            except Exception:
+                location = "Location Unspecified"
             
+            # Check if job already exists in database
             cursor.execute("SELECT id FROM job_matches WHERE company_name = ? AND job_title = ?", (company.strip(), title.strip()))
             if cursor.fetchone(): continue
 
+            # Click "See more" for full description
             try:
                 see_more = page.locator("button:has-text('See more')").first
                 await see_more.click()
@@ -127,20 +146,40 @@ async def run_job_scan(resume_text):
             except: pass
             
             job_text = await page.locator(".jobs-description__content").inner_text()
-            analysis = get_ai_analysis(job_text, resume_text)
+            
+            # --- Strategic Research & AI Analysis ---
+            # 1. Research company hiring insights
+            research_data = get_company_insights(company.strip())
+            
+            # 2. Get the tailored AI analysis
+            analysis = get_ai_analysis(job_text, resume_text, research_data)
 
             if analysis:
                 cursor.execute('''
-                    INSERT INTO job_matches (company_name, job_title, match_score, decision, bridge_tool, resume_tweak, raw_description, date_scanned)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
-                ''', (company.strip(), title.strip(), analysis['match_score'], analysis['decision'], 
-                      analysis['bridge_tool'], analysis['resume_tweak'], job_text))
+                    INSERT INTO job_matches (
+                        company_name, job_title, location, match_score, decision, 
+                        bridge_tool, days_to_learn, hiring_velocity, resume_tweak, 
+                        raw_description, interview_wait_time, date_scanned
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                ''', (
+                    company.strip(), 
+                    title.strip(), 
+                    location, 
+                    analysis['match_score'], 
+                    analysis['decision'], 
+                    analysis['bridge_tool'], 
+                    analysis['days_to_learn'], 
+                    analysis['hiring_velocity'], 
+                    analysis['resume_tweak'], 
+                    job_text, 
+                    analysis['interview_wait_time']
+                ))
                 conn.commit()
 
         conn.close()
         await context.close()
-        status_bar.success("✅ Fresh scan complete! Refresh data to see new matches.")
-
+        status_bar.success("Fresh scan complete! Refresh the data to see your new matches.")
 # --- 4. THE UI LAYOUT ---
 # 1. Initialize a simple memory for the session
 if "resume_processed" not in st.session_state:
@@ -204,7 +243,7 @@ if not data.empty:
     if not display_data.empty:
         st.subheader("Top Matches")
         # Added 'location' to the columns so you can see it in the table
-        display_cols = ['company_name', 'job_title', 'location', 'match_score', 'decision']
+        display_cols = ['company_name', 'job_title', 'location', 'match_score', 'decision', 'date_scanned']
         
         def color_score(val):
             color = 'green' if val >= 80 else 'orange' if val >= 60 else 'red'

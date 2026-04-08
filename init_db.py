@@ -3,7 +3,8 @@ import sqlite3
 def setup_database():
     conn = sqlite3.connect('jobs.db')
     cursor = conn.cursor()
-
+    print("Refreshing job_matches table...")
+    cursor.execute("DROP TABLE IF EXISTS job_matches") # This is required to add new columns!
     # 1. Job Matches Table (Keeping this as is)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS job_matches (
@@ -14,8 +15,11 @@ def setup_database():
             match_score INTEGER,
             decision TEXT,
             bridge_tool TEXT,
+            days_to_learn INTEGER,
+            hiring_velocity TEXT,
             resume_tweak TEXT,
             raw_description TEXT,
+            interview_wait_time TEXT,
             date_scanned TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
