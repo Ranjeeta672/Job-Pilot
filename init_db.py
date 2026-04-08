@@ -10,6 +10,7 @@ def setup_database():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             company_name TEXT,
             job_title TEXT,
+            location TEXT,
             match_score INTEGER,
             decision TEXT,
             bridge_tool TEXT,

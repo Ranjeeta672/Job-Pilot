@@ -8,6 +8,11 @@ from pypdf import PdfReader
 from docx import Document
 from playwright.async_api import async_playwright
 from google import genai
+from googlesearch import search
+import sys
+
+if sys.platform == 'win32':
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
 
 # --- 1. CONFIG & AI SETUP ---
 API_KEY = "AIzaSyCnfZmjDEJfyOE3VoTlNIPy3tf1Pakb9rQ"
@@ -47,20 +52,48 @@ def extract_text_from_file(uploaded_file):
             text += para.text + "\n"
     return text
 
-def get_ai_analysis(job_text, resume_text):
-    prompt = f"Analyze this resume for this job. RESUME: {resume_text} JOB: {job_text} OUTPUT JSON ONLY: {{'match_score': int, 'decision': 'Apply'|'Skip'|'Learn', 'bridge_tool': 'string', 'resume_tweak': 'string'}}"
+def get_ai_analysis(job_text, resume_text, research_text=""):
+    prompt = f"""
+    Compare Ranjeeta's resume to this job. 
+    RESUME: {resume_text}
+    JOB DESCRIPTION: {job_text}
+    COMPANY RESEARCH: {research_text}
+
+    Analyze the hiring urgency (Immediate vs Notice Period) and company speed.
+    OUTPUT JSON ONLY: 
+    {{
+      "match_score": int, 
+      "decision": "Apply"|"Skip"|"Learn", 
+      "bridge_tool": "string",
+      "days_to_learn": int,
+      "hiring_velocity": "Fast"|"Medium"|"Slow",
+      "interview_wait_time": "string"
+    }}
+    """
     try:
         response = client.models.generate_content(model="gemini-2.5-flash", contents=prompt)
         clean_json = response.text.replace("```json", "").replace("```", "").strip()
         return json.loads(clean_json)
     except: return None
+def get_company_insights(company_name):
+    """Searches Google for hiring timelines to inform the learning bridge."""
+    query = f"{company_name} hiring process interview timeline"
+    results = []
+    try:
+        # This requires: pip install googlesearch-python
+        from googlesearch import search
+        for j in search(query, num=3, stop=3, pause=2):
+            results.append(j)
+    except:
+        return "No specific hiring data found."
+    return " ".join(results)
 
 # --- 3. THE SCRAPER ENGINE ---
 
 async def run_job_scan(resume_text):
     async with async_playwright() as p:
         user_data_dir = os.path.join(os.getcwd(), "bot_data")
-        context = await p.chromium.launch_persistent_context(user_data_dir, headless=False, channel="chrome")
+        context = await p.chromium.launch_persistent_context(user_data_dir, headless=True, channel="chrome")
         page = context.pages[0]
         
         search_url = "https://www.linkedin.com/jobs/search/?f_E=2&f_JT=F&f_TPR=r86400&keywords=Data%20Engineer"
@@ -109,10 +142,12 @@ async def run_job_scan(resume_text):
         status_bar.success("✅ Fresh scan complete! Refresh data to see new matches.")
 
 # --- 4. THE UI LAYOUT ---
-
+# 1. Initialize a simple memory for the session
+if "resume_processed" not in st.session_state:
+    st.session_state.resume_processed = False
 # Sidebar: Identity & Resume Management
 st.sidebar.title("👤 Candidate Profile")
-st.sidebar.info("**Ranjeeta Sahoo**\n\nData Engineer | Metallurgy")
+st.sidebar.info("**Ranjeeta Sahoo**\n\nData Engineer")
 st.sidebar.write("---")
 
 saved_resume, last_updated = get_current_profile()
@@ -124,12 +159,17 @@ else:
 
 st.sidebar.header("📁 Resume Center")
 uploaded_file = st.sidebar.file_uploader("Update Resume (PDF/DOCX)", type=["pdf", "docx"])
-
-if uploaded_file:
-    new_resume_text = extract_text_from_file(uploaded_file)
-    update_user_profile(new_resume_text)
-    st.sidebar.success("Resume updated successfully!")
+# 2. Use the sidebar spinner here
+if uploaded_file and not st.session_state.resume_processed:
+    with st.sidebar.spinner("Saving your resume..."):
+        new_resume_text = extract_text_from_file(uploaded_file)
+        update_user_profile(new_resume_text)
+        # Record that we are done so it doesn't loop
+        st.session_state.resume_processed = True
     st.rerun()
+# Reset the memory if the file is removed
+if not uploaded_file:
+    st.session_state.resume_processed = False
 
 # The Scan Button: Uses DB resume if no new upload is present
 if saved_resume:
@@ -149,38 +189,55 @@ def get_clean_df():
 data = get_clean_df()
 
 if not data.empty:
-    # 1. CLEAN TABLE (Only the important columns)
-    st.subheader("🎯 Top 5 Matches (At-a-Glance)")
-    display_cols = ['company_name', 'job_title', 'match_score', 'decision', 'date_scanned']
-    
-    def color_score(val):
-        color = 'green' if val >= 80 else 'orange' if val >= 60 else 'red'
-        return f'color: {color}; font-weight: bold'
-    
-    st.table(data[display_cols].head(5).style.map(color_score, subset=['match_score']))
+    # 1. Location Filter Logic
+    # This creates a list of unique locations found in your database
+    locations = ["All"] + sorted(data['location'].unique().tolist())
+    selected_location = st.selectbox("Filter by Location:", locations)
 
-    st.markdown("---")
+    # We create 'display_data' so the rest of the app only shows what you filtered
+    if selected_location != "All":
+        display_data = data[data['location'] == selected_location]
+    else:
+        display_data = data
 
-    # 2. DEEP ANALYSIS DROPDOWN (Restored!)
-    st.subheader("🔍 Mentor Deep Analysis")
-    job_labels = (data['company_name'] + " - " + data['job_title']).tolist()
-    selected_label = st.selectbox("Pick a job to see the detailed match breakdown:", job_labels)
-    
-    # Filter specific job info
-    job_info = data[(data['company_name'] + " - " + data['job_title']) == selected_label].iloc[0]
-    
-    col1, col2 = st.columns(2)
-    with col1:
-        st.metric("Match Score", f"{job_info['match_score']}%")
-        st.write(f"**Decision:** {job_info['decision']}")
-        st.write(f"**15-Day Learning Bridge:** `{job_info['bridge_tool']}`")
+    # 2. Top Matches Table
+    if not display_data.empty:
+        st.subheader("Top Matches")
+        # Added 'location' to the columns so you can see it in the table
+        display_cols = ['company_name', 'job_title', 'location', 'match_score', 'decision']
+        
+        def color_score(val):
+            color = 'green' if val >= 80 else 'orange' if val >= 60 else 'red'
+            return f'color: {color}; font-weight: bold'
+        
+        # Use display_data here instead of data
+        st.table(display_data[display_cols].head(5).style.map(color_score, subset=['match_score']))
 
-    with col2:
-        st.write("**💡 Resume Tweak Advice:**")
-        st.info(job_info['resume_tweak'])
+        st.markdown("---")
 
-    with st.expander("📄 View Full Job Description"):
-        st.write(job_info['raw_description'])
+        # 3. Mentor Deep Analysis
+        st.subheader("Mentor Deep Analysis")
+        # Use display_data here so the dropdown matches your filter
+        job_labels = (display_data['company_name'] + " - " + display_data['job_title']).tolist()
+        selected_label = st.selectbox("Pick a job to see the detailed match breakdown:", job_labels)
+        
+        # Filter specific job info from display_data
+        job_info = display_data[(display_data['company_name'] + " - " + display_data['job_title']) == selected_label].iloc[0]
+        
+        col1, col2 = st.columns(2)
+        with col1:
+            st.metric("Match Score", f"{job_info['match_score']}%")
+            st.write(f"**Hiring Speed:** {job_info['hiring_velocity']}")
+            st.write(f"**Target Learning Time:** {job_info['days_to_learn']} Days")
+
+        with col2:
+            st.write("**Hiring Insights:**")
+            st.info(f"Typically takes {job_info['interview_wait_time']} for the interview process.")
+
+        with st.expander("View Full Job Description"):
+            st.write(job_info['raw_description'])
+    else:
+        st.warning(f"No jobs found for {selected_location} in the current database.")
 
 else:
     st.info("Upload your resume in the sidebar to begin your journey!")
