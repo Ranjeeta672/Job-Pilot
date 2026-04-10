@@ -96,10 +96,11 @@ def get_company_insights(company_name):
 
 # --- 3. THE SCRAPER ENGINE ---
 
+# --- 3. THE SCRAPER ENGINE ---
+
 async def run_job_scan(resume_text):
     async with async_playwright() as p:
         user_data_dir = os.path.join(os.getcwd(), "bot_data")
-        # Headless=True keeps the browser in the background
         context = await p.chromium.launch_persistent_context(user_data_dir, headless=True, channel="chrome")
         page = context.pages[0]
         
@@ -112,33 +113,47 @@ async def run_job_scan(resume_text):
         conn = get_db_connection()
         cursor = conn.cursor()
         status_bar = st.empty()
+
+        # --- START OF NEW DYNAMIC LOOP ---
+        job_index = 0
+        max_jobs = 40 # Scans up to 40 jobs to find the best matches
         
-        for i in range(5):
-            status_bar.write(f"Analyzing Job #{i+1}...")
-            job_card = page.locator(card_selector).nth(i)
-            if not await job_card.is_visible(): break
+        while job_index < max_jobs:
+            status_bar.write(f"Analyzing Job #{job_index + 1}...")
+            job_card = page.locator(card_selector).nth(job_index)
+            
+            if not await job_card.is_visible(): 
+                break
             
             await job_card.click()
             await asyncio.sleep(4)
+            
+            # 1. CAPTURE THE LINK IMMEDIATELY
+            job_link = page.url 
 
-            # Extract basic details
+            # 2. EXTRACT DETAILS
             title = await page.locator(".job-details-jobs-unified-top-card__job-title").inner_text()
             company = await page.locator(".job-details-jobs-unified-top-card__company-name").inner_text()
-
-            # --- Safety Check for Location ---
-            try:
-                # Only wait 5 seconds for location to appear
-                raw_location = await page.locator(".job-details-jobs-unified-top-card__primary-description").inner_text(timeout=5000)
-                # Clean the LinkedIn location string
-                location = raw_location.split('·')[1].strip() if '·' in raw_location else raw_location.strip()
-            except Exception:
-                location = "Location Unspecified"
             
-            # Check if job already exists in database
-            cursor.execute("SELECT id FROM job_matches WHERE company_name = ? AND job_title = ?", (company.strip(), title.strip()))
-            if cursor.fetchone(): continue
+            # Using your refined Location Logic
+            try:
+                spans = await page.locator(".job-details-jobs-unified-top-card__primary-description span").all_inner_texts()
+                if spans:
+                    location_candidates = [s.strip() for s in spans if len(s.strip()) > 3 and "·" not in s]
+                    location = location_candidates[0] if location_candidates else "Location Unspecified"
+                else:
+                    raw_text = await page.locator(".job-details-jobs-unified-top-card__primary-description").inner_text(timeout=3000)
+                    location = raw_text.split('·')[0].strip() if '·' in raw_text else raw_text.strip()
+            except:
+                location = "Location Unspecified"
 
-            # Click "See more" for full description
+            # 3. DUPLICATE CHECK
+            cursor.execute("SELECT id FROM job_matches WHERE company_name = ? AND job_title = ?", (company.strip(), title.strip()))
+            if cursor.fetchone(): 
+                job_index += 1
+                continue
+
+            # 4. GET FULL DESCRIPTION
             try:
                 see_more = page.locator("button:has-text('See more')").first
                 await see_more.click()
@@ -147,39 +162,34 @@ async def run_job_scan(resume_text):
             
             job_text = await page.locator(".jobs-description__content").inner_text()
             
-            # --- Strategic Research & AI Analysis ---
-            # 1. Research company hiring insights
+            # 5. AI ANALYSIS & RESEARCH
             research_data = get_company_insights(company.strip())
-            
-            # 2. Get the tailored AI analysis
             analysis = get_ai_analysis(job_text, resume_text, research_data)
 
-            if analysis:
+            # 6. FILTER & SAVE (80%+ ONLY)
+            if analysis and analysis['match_score'] >= 80:
                 cursor.execute('''
                     INSERT INTO job_matches (
-                        company_name, job_title, location, match_score, decision, 
+                        company_name, job_title, location, job_link, match_score, decision, 
                         bridge_tool, days_to_learn, hiring_velocity, resume_tweak, 
                         raw_description, interview_wait_time, date_scanned
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
                 ''', (
-                    company.strip(), 
-                    title.strip(), 
-                    location, 
-                    analysis['match_score'], 
-                    analysis['decision'], 
-                    analysis['bridge_tool'], 
-                    analysis['days_to_learn'], 
-                    analysis['hiring_velocity'], 
-                    analysis['resume_tweak'], 
-                    job_text, 
-                    analysis['interview_wait_time']
+                    company.strip(), title.strip(), location, job_link,
+                    analysis['match_score'], analysis['decision'], 
+                    analysis['bridge_tool'], analysis['days_to_learn'], 
+                    analysis['hiring_velocity'], analysis['resume_tweak'], 
+                    job_text, analysis['interview_wait_time']
                 ))
                 conn.commit()
+            
+            job_index += 1
+        # --- END OF LOOP ---
 
         conn.close()
         await context.close()
-        status_bar.success("Fresh scan complete! Refresh the data to see your new matches.")
+        status_bar.success("✅ Scan complete! Check your dashboard for 80%+ matches.")
 # --- 4. THE UI LAYOUT ---
 # 1. Initialize a simple memory for the session
 if "resume_processed" not in st.session_state:
@@ -216,7 +226,7 @@ if saved_resume:
         asyncio.run(run_job_scan(saved_resume))
 
 # Main Dashboard
-st.title("🚀 Ranjeeta's Job Pilot")
+st.title("Ranjeeta's Job Pilot")
 st.markdown("---")
 
 def get_clean_df():
@@ -228,55 +238,59 @@ def get_clean_df():
 data = get_clean_df()
 
 if not data.empty:
-    # 1. Location Filter Logic
-    # This creates a list of unique locations found in your database
-    locations = ["All"] + sorted(data['location'].unique().tolist())
-    selected_location = st.selectbox("Filter by Location:", locations)
+    # 1. THE 80% FILTER: Only keep high-quality matches
+    high_match_data = data[data['match_score'] >= 80]
 
-    # We create 'display_data' so the rest of the app only shows what you filtered
-    if selected_location != "All":
-        display_data = data[data['location'] == selected_location]
+    if not high_match_data.empty:
+        # 2. Location Filter (based on high-match jobs only)
+        locations = ["All"] + sorted(high_match_data['location'].unique().tolist())
+        selected_location = st.selectbox("Filter by Location:", locations)
+
+        if selected_location != "All":
+            display_data = high_match_data[high_match_data['location'] == selected_location]
+        else:
+            display_data = high_match_data
+
+        # 3. Top Matches Table with Clickable Links
+        if not display_data.empty:
+            st.subheader("High-Priority Matches (80%+)")
+            
+            # Create a copy to format the 'Apply' link without breaking the original data
+            table_df = display_data.copy()
+            table_df['Apply'] = table_df['job_link'].apply(lambda x: f"[Click to Apply]({x})")
+            
+            display_cols = ['company_name', 'job_title', 'location', 'match_score', 'Apply', 'date_scanned']
+            
+            # Use st.write with to_markdown to make the links clickable
+            st.write(table_df[display_cols].head(10).to_markdown(index=False))
+
+            st.markdown("---")
+
+            # 4. Mentor Deep Analysis
+            st.subheader("Mentor Deep Analysis")
+            job_labels = (display_data['company_name'] + " - " + display_data['job_title']).tolist()
+            selected_label = st.selectbox("Pick a job to see the detailed match breakdown:", job_labels)
+            
+            job_info = display_data[(display_data['company_name'] + " - " + display_data['job_title']) == selected_label].iloc[0]
+            
+            col1, col2 = st.columns(2)
+            with col1:
+                st.metric("Match Score", f"{job_info['match_score']}%")
+                st.write(f"**Hiring Speed:** {job_info['hiring_velocity']}")
+                st.write(f"**Target Learning Time:** {job_info['days_to_learn']} Days")
+                st.write(f"**Bridge Tool:** `{job_info['bridge_tool']}`")
+
+            with col2:
+                st.write("**Hiring Insights:**")
+                st.success(f"Typically takes {job_info['interview_wait_time']} for the interview process.")
+                st.write(f"**Direct Link:** [Open LinkedIn Page]({job_info['job_link']})")
+
+            with st.expander("View Full Job Description"):
+                st.write(job_info['raw_description'])
+        else:
+            st.warning(f"No 80%+ matches found in {selected_location}.")
     else:
-        display_data = data
-
-    # 2. Top Matches Table
-    if not display_data.empty:
-        st.subheader("Top Matches")
-        # Added 'location' to the columns so you can see it in the table
-        display_cols = ['company_name', 'job_title', 'location', 'match_score', 'decision', 'date_scanned']
-        
-        def color_score(val):
-            color = 'green' if val >= 80 else 'orange' if val >= 60 else 'red'
-            return f'color: {color}; font-weight: bold'
-        
-        # Use display_data here instead of data
-        st.table(display_data[display_cols].head(5).style.map(color_score, subset=['match_score']))
-
-        st.markdown("---")
-
-        # 3. Mentor Deep Analysis
-        st.subheader("Mentor Deep Analysis")
-        # Use display_data here so the dropdown matches your filter
-        job_labels = (display_data['company_name'] + " - " + display_data['job_title']).tolist()
-        selected_label = st.selectbox("Pick a job to see the detailed match breakdown:", job_labels)
-        
-        # Filter specific job info from display_data
-        job_info = display_data[(display_data['company_name'] + " - " + display_data['job_title']) == selected_label].iloc[0]
-        
-        col1, col2 = st.columns(2)
-        with col1:
-            st.metric("Match Score", f"{job_info['match_score']}%")
-            st.write(f"**Hiring Speed:** {job_info['hiring_velocity']}")
-            st.write(f"**Target Learning Time:** {job_info['days_to_learn']} Days")
-
-        with col2:
-            st.write("**Hiring Insights:**")
-            st.info(f"Typically takes {job_info['interview_wait_time']} for the interview process.")
-
-        with st.expander("View Full Job Description"):
-            st.write(job_info['raw_description'])
-    else:
-        st.warning(f"No jobs found for {selected_location} in the current database.")
+        st.info("No 80%+ matches found yet. Start a new scan to find better opportunities!")
 
 else:
     st.info("Upload your resume in the sidebar to begin your journey!")

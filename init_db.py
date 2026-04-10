@@ -12,6 +12,7 @@ def setup_database():
             company_name TEXT,
             job_title TEXT,
             location TEXT,
+            job_link TEXT,
             match_score INTEGER,
             decision TEXT,
             bridge_tool TEXT,
